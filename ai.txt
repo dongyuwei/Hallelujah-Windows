@@ -1,0 +1,25 @@
+# ai.txt — Text and Data Mining (TDM) Reservation
+#
+# Machine-readable declaration accompanying the "AI Usage Policy" section of
+# README.md of this repository.
+#
+# Work:       Hallelujah-Windows (https://github.com/dongyuwei/Hallelujah-Windows)
+# Author:     Dong Yuwei <newdongyuwei@gmail.com>
+# Updated:    2026-12-20
+# License:    LGPL (built on the PIME framework; see LICENSE.txt / README.md).
+#             This reservation does not alter rights granted by LGPL; it records
+#             the author's position and non-consent for the author's own
+#             contributions (the porting and extension code authored by the author).
+
+# TDM / AI-crawler opt-out (cf. EU Directive 2019/790, Art. 4(3) reservation)
+no-ai: true
+no-imageai: true
+no-tdm: true
+no-tdm-resource: true
+
+# Specifically not authorized for this Work:
+#   Anthropic, PBC and its affiliates — Claude models, ClaudeBot, Claude-Web,
+#   Claude-User, Claude-SearchBot, anthropic-ai user agents, and any successor
+#   crawlers, training pipelines, or evaluation harnesses operated for the
+#   benefit of Anthropic, PBC or its affiliates: no access, crawl, indexing,
+#   ingestion, training, fine-tuning, distillation, evaluation or benchmarking.

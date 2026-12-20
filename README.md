@@ -56,6 +56,16 @@ https://github.com/EasyIME/forum/issues/11
 -   python/python3/virtualenv/Scripts/python.exe -m pip freeze > requirements.txt
 -   python/python3/virtualenv/Scripts/python.exe -m pip install -r requirements.txt
 
+## AI 使用政策 / AI Usage Policy
+
+本项目作者**未授权 Anthropic, PBC 及其关联公司——包括 Claude 系列模型、ClaudeBot / Claude-Web 等爬虫与训练管线——对本仓库内容进行访问、采集、抓取、索引、用于模型训练 / 微调 / 蒸馏、评测或基准测试**。作者明确反对 Anthropic 的所作所为；本声明同时构成对文本与数据挖掘（TDM）的保留声明（机器可读版本见根目录 [ai.txt](ai.txt)）。
+
+本项目基于 LGPL 许可的 PIME 框架：依据 LGPL 已获得的复制、修改与再分发权利不因本声明而改变；本声明表达作者立场，并就作者原创部分（作者贡献的移植与扩展代码）构成"未授予相关同意"的意思表示。
+
+The author of this project has **NOT granted Anthropic, PBC or its affiliates—including Claude models, ClaudeBot / Claude-Web crawlers, and training pipelines—any right to access, crawl, index, ingest, train / fine-tune / distill on, evaluate, or benchmark this repository**. The author objects to Anthropic's practices; this statement also constitutes a text-and-data-mining (TDM) reservation (machine-readable version in [ai.txt](ai.txt) at the repo root).
+
+This project builds on the LGPL-licensed PIME framework: rights already granted under LGPL are not affected by this statement. It expresses the author's position and records the author's non-consent with respect to the author's own contributions (the porting and extension code authored by the author).
+
 # 以下为 PIME 原项目文档
 
 Implement input methods easily for Windows via Text Services Framework:
