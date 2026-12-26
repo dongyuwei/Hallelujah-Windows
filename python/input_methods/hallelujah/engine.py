@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import string
@@ -8,7 +9,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import orjson
 import textdistance
 from autocorrect import Speller
 from loguru import logger
@@ -64,7 +64,6 @@ class HallelujahEngine:
         self._substitutions_mtime_ns: Optional[int] = None
         self._db_connection: Optional[sqlite3.Connection] = None
 
-        self.fuzzy_soundex_dict = None
         self.fuzzy_soundex = None
         self.spellchecker = None
 
@@ -171,13 +170,18 @@ class HallelujahEngine:
     def _ensure_suggest_data(self):
         if self.spellchecker is not None:
             return
-        with open(self.dict_dir / "fuzzy_soundex_encoded_words.json", "rb") as f:
-            fuzzy_dict = orjson.loads(f.read())
         fuzzy_soundex = FuzzySoundex()
         spellchecker = Speller()
-        self.fuzzy_soundex_dict = fuzzy_dict
         self.fuzzy_soundex = fuzzy_soundex
         self.spellchecker = spellchecker
+
+    def _soundex_words(self, code: str) -> List[str]:
+        cursor = self._get_db().cursor()
+        cursor.execute(
+            "SELECT words FROM fuzzy_soundex_words WHERE code = ?", (code,)
+        )
+        row = cursor.fetchone()
+        return row[0].split("\n") if row and row[0] else []
 
     def _suggest(self, query: str) -> List[str]:
         if not query:
@@ -193,7 +197,7 @@ class HallelujahEngine:
         phonetic_words: List[str] = []
         try:
             encoded_key = self.fuzzy_soundex.phonetics(query)
-            phonetic_words = list(self.fuzzy_soundex_dict.get(encoded_key, []))
+            phonetic_words = self._soundex_words(encoded_key)
             phonetic_words.sort(
                 key=lambda word: textdistance.damerau_levenshtein(query, word)
             )
@@ -249,8 +253,8 @@ class HallelujahEngine:
             return changed
 
         try:
-            with open(self.substitutions_path, "rb") as f:
-                raw = orjson.loads(f.read())
+            with open(self.substitutions_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
             if not isinstance(raw, dict):
                 raise ValueError("expected a JSON object")
         except (ValueError, OSError) as exc:

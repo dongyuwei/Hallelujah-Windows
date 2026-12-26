@@ -23,16 +23,15 @@ from keycodes import (
 )
 from textService import COMMAND_LEFT_CLICK, TextService
 
-try:
+if __package__:
     from .engine import POOL_LIMIT, HallelujahEngine
-except ImportError:
+else:
     from engine import POOL_LIMIT, HallelujahEngine
 
 IPA_TOGGLE_BUTTON_ID = "hallelujah-ipa-toggle"
 COMMAND_TOGGLE_IPA = 1001
 IPA_TOGGLE_TOOLTIP = "Toggle IPA and translation (Ctrl+`)"
 PAGE_SIZE = 9
-CANDIDATE_POOL_LIMIT = POOL_LIMIT
 
 _default_engine = None
 _default_engine_lock = threading.Lock()
@@ -159,7 +158,7 @@ class HallelujahTextService(TextService):
 
     def inputWithCandidates(self, input):
         self._all_candidate_items = self.engine.candidates(
-            input, show_ipa=self.showIPA, limit=CANDIDATE_POOL_LIMIT
+            input, show_ipa=self.showIPA, limit=POOL_LIMIT
         )
         self._candidate_page = 0
         self._sync_candidate_page(0)

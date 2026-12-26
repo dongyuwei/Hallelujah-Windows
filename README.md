@@ -62,11 +62,11 @@ Windows CI 使用仓库内置虚拟环境解释器执行同一命令：`.\python
 
 ### Python 层代码结构与词库约定
 
-- `python/input_methods/hallelujah/engine.py`：纯查词引擎 `HallelujahEngine`，不依赖 TSF/Windows 环境变量；返回结构化 `Candidate(commit_text, display_text, source)`，把上屏文本与候选窗显示文本分离。SQLite 以 `mode=ro&immutable=1` 只读直连安装目录词库，不复制 DB、不生成 `-wal`/`-shm` 文件。前缀和纠错建议结果使用有界 `lru_cache` 缓存；释义按单词做有界 `OrderedDict` 缓存（最多 4096 词，每次只把未命中单词合并成一次 `IN` 批量查询，未收录词也缓存空值）；当前缀匹配已填满目标候选池（引擎默认 9 个，输入法实例使用 `POOL_LIMIT`=50 个）时不再计算后续纠错/模糊音建议（结果与全量合并截断完全一致）。引擎创建后会启动一个后台守护线程（使用自己独立的只读 sqlite 连接）异步预热 `a`~`z` 26 个单字母前缀的词频前 50（`POOL_LIMIT`）结果（存入固定 26 键的 `self._prefix_warm_results` 字典，实测对象总占用约 72.6 KiB，前台未命中或请求超过预热条数时回退正常 SQL 查询而不阻塞等待）。`Speller`、`FuzzySoundex` 和模糊音 JSON 词典延迟到首次真正需要纠错/建议时才加载，因此引擎 `__init__` 本身不解析大 JSON，实测初始化和 Python 分配峰值都接近零开销。词库只在首次创建引擎时懒加载一次，由同进程内所有输入法实例共享（不要在单个实例 `onDeactivate` 时关闭共享连接）。
+- `python/input_methods/hallelujah/engine.py`：纯查词引擎 `HallelujahEngine`，不依赖 TSF/Windows 环境变量；返回结构化 `Candidate(commit_text, display_text, source)`，把上屏文本与候选窗显示文本分离。SQLite 以 `mode=ro&immutable=1` 只读直连安装目录词库，不复制 DB、不生成 `-wal`/`-shm` 文件。前缀和纠错建议结果使用有界 `lru_cache` 缓存；释义按单词做有界 `OrderedDict` 缓存（最多 4096 词，每次只把未命中单词合并成一次 `IN` 批量查询，未收录词也缓存空值）；当前缀匹配已填满目标候选池（引擎默认 9 个，输入法实例使用 `POOL_LIMIT`=50 个）时不再计算后续纠错/模糊音建议（结果与全量合并截断完全一致）。引擎创建后会启动一个后台守护线程（使用自己独立的只读 sqlite 连接）异步预热 `a`~`z` 26 个单字母前缀的词频前 50（`POOL_LIMIT`）结果（存入固定 26 键的 `self._prefix_warm_results` 字典，实测对象总占用约 72.6 KiB，前台未命中或请求超过预热条数时回退正常 SQL 查询而不阻塞等待）。拼音和模糊音候选桶全部存于 SQLite 表按主键索引查询；`Speller` 和 `FuzzySoundex` 延迟到首次需要纠错/建议时才初始化，配置 JSON 解析只用标准库 `json`（不依赖 `orjson`），因此引擎 `__init__` 本身不解析任何大 JSON。词库只在首次创建引擎时初始化一次，由同进程内所有输入法实例共享（不要在单个实例 `onDeactivate` 时关闭共享连接）。
 - `python/input_methods/hallelujah/ime_hallelujah.py`：PIME `TextService` 薄适配层，只负责按键分发、候选光标、分页切片和 reply 组装。PIME 的 C++ 候选窗要求 `candidateList` 数量不超过 `selKeys` 数量（`PIMETextService.cpp` 有 `assert(candidates_.size() <= selKeys_.size())`），所以完整候选池（最多 50 个 `Candidate`）保存在 Python 的 `self._all_candidate_items` 中，每次只把当前页最多 9 条 `display_text` 传给 `setCandidateList`。
-- 词库 schema（`words` + `cedict_pinyin` 两张表，`word` 与 `pinyin` 均为主键索引，无冗余 `idx_word`）与 Mac 端 `hallelujahIM` 的 v3 schema 对齐，`PRAGMA journal_mode=DELETE`、`user_version=3`。拼音词条存于 `cedict_pinyin` 表（主键索引查询），运行时不再加载 `cedict.json` 进内存（节省约 57 MB Python 常驻对象）。
-- 运行时随安装包分发的词库文件在 `python/input_methods/hallelujah/dict/` 下（`words_with_frequency_and_translation_and_ipa.sqlite3` 和 `fuzzy_soundex_encoded_words.json`），运行时不会修改它们；安装包打包时已排除 `__pycache__`、`*.pyc` 和 sqlite sidecar 文件。
-- 拼音源文件 `cedict.json` 放在仓库根目录 `dictionary/` 下（只作构建输入，**不打包进安装包**）。修改拼音数据后执行 `python3 dictionary/build-sqlite.py` 重新构建运行时 DB（自动导入 `cedict_pinyin`、去 `idx_word`、`VACUUM` 并保持 `journal_mode=DELETE` 与 `user_version`；脚本可重复执行）。
+- 词库 schema 共三张表：`words`、`cedict_pinyin`（拼音 -> 候选）、`fuzzy_soundex_words`（模糊音编码 -> 候选桶），`word`/`pinyin`/`code` 均为主键索引，无冗余 `idx_word`；`PRAGMA journal_mode=DELETE`、`user_version=4`（前两张表与 Mac 端 `hallelujahIM` v3 对齐，Windows 额外包含模糊音桶表，用版本号 4 区分）。拼音与模糊音都不再加载成内存大 JSON，合计节省约 70 MB Python 常驻对象（约 57 MB 拼音 dict + 约 13.75 MB 模糊音 dict）。
+- 运行时随安装包分发的词库只有 `python/input_methods/hallelujah/dict/` 下这一个文件：`words_with_frequency_and_translation_and_ipa.sqlite3`（约 23.7 MB，小于重构前 DB 加两份 JSON 合计的约 32.6 MB），运行时只读不修改；安装包打包时已排除 `__pycache__`、`*.pyc` 和 sqlite sidecar 文件。
+- 词库构建源文件 `cedict.json` 和 `fuzzy_soundex_encoded_words.json` 放在仓库根目录 `dictionary/` 下（只作构建输入，**不打包进安装包**）。修改后执行 `python3 dictionary/build-sqlite.py` 重新生成运行时 DB（自动导入 `cedict_pinyin` 和 `fuzzy_soundex_words`、去 `idx_word`、`VACUUM` 并保持 `journal_mode=DELETE` 与 `user_version=4`；脚本幂等可重复执行）。模糊音编码桶的原始生成脚本在 Mac 项目 `hallelujahIM/dictionary/encode-by-fuzzy-soundex.js`。
 
 ## DeepWiki
 https://deepwiki.com/dongyuwei/Hallelujah-Windows
@@ -85,10 +85,10 @@ https://github.com/EasyIME/forum/issues/11
 `C:\Users\<user>\AppData\Local\PIME\Log\PIME-hallelujah.log`（单文件达到 10 MB 自动轮转，保留 7 天）
 
 ## pip install packages
-- I use Python 3.11.1
--   python/python3/virtualenv/Scripts/python.exe -m pip install -U pyphonetics
--   python/python3/virtualenv/Scripts/python.exe -m pip freeze > requirements.txt
--   python/python3/virtualenv/Scripts/python.exe -m pip install -r requirements.txt
+- 运行时捆绑的 Python 为 3.11.1（`python/python3/virtualenv/Scripts/python.exe`），打包时已移除不再使用的 `orjson`。
+- `requirements.txt` 只钉 4 个直接依赖的版本（`autocorrect`、`loguru`、`pyphonetics`、`textdistance`）；传递依赖（Windows 下 `loguru` 需要的 `colorama`、`win32-setctime` 和 `pyphonetics` 需要的 `unidecode`）交给 pip 按平台自动解析，不要再用 `pip freeze > requirements.txt` 覆盖。
+- 在 Windows 上同步依赖到内置虚拟环境：
+  `python/python3/virtualenv/Scripts/python.exe -m pip install -r requirements.txt`
 
 ## AI 使用政策 / AI Usage Policy
 
