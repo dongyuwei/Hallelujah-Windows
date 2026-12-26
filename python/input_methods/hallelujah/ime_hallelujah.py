@@ -24,15 +24,15 @@ from keycodes import (
 from textService import COMMAND_LEFT_CLICK, TextService
 
 try:
-    from .engine import HallelujahEngine
+    from .engine import POOL_LIMIT, HallelujahEngine
 except ImportError:
-    from engine import HallelujahEngine
+    from engine import POOL_LIMIT, HallelujahEngine
 
 IPA_TOGGLE_BUTTON_ID = "hallelujah-ipa-toggle"
 COMMAND_TOGGLE_IPA = 1001
 IPA_TOGGLE_TOOLTIP = "Toggle IPA and translation (Ctrl+`)"
 PAGE_SIZE = 9
-CANDIDATE_POOL_LIMIT = 50
+CANDIDATE_POOL_LIMIT = POOL_LIMIT
 
 _default_engine = None
 _default_engine_lock = threading.Lock()
@@ -166,7 +166,6 @@ class HallelujahTextService(TextService):
 
         self.setCompositionString(input)
         self.setCompositionCursor(len(input))
-        self.setCandidateCursor(0)
         self.setShowCandidates(bool(self._all_candidate_items))
 
     def _sync_candidate_page(self, cursor_in_page):

@@ -15,6 +15,7 @@ from loguru import logger
 from pyphonetics import FuzzySoundex
 
 MAX_CANDIDATES = 9
+POOL_LIMIT = 50
 PREFIX_LIMIT = 10
 SPELL_LIMIT = 3
 PINYIN_LIMIT = 3
@@ -63,11 +64,9 @@ class HallelujahEngine:
         self._substitutions_mtime_ns: Optional[int] = None
         self._db_connection: Optional[sqlite3.Connection] = None
 
-        with open(self.dict_dir / "fuzzy_soundex_encoded_words.json", "rb") as f:
-            self.fuzzy_soundex_dict = orjson.loads(f.read())
-
-        self.fuzzy_soundex = FuzzySoundex()
-        self.spellchecker = Speller()
+        self.fuzzy_soundex_dict = None
+        self.fuzzy_soundex = None
+        self.spellchecker = None
 
         self._query_prefix_cached = lru_cache(maxsize=CACHE_SIZE)(self._query_prefix)
         self._suggest_cached = lru_cache(maxsize=CACHE_SIZE)(self._suggest)
@@ -127,7 +126,9 @@ class HallelujahEngine:
             for ch in string.ascii_lowercase:
                 if self._warm_cancel.is_set():
                     break
-                self._prefix_warm_results[ch] = self._query_prefix_on(conn, ch)
+                self._prefix_warm_results[ch] = self._query_prefix_on(
+                    conn, ch, POOL_LIMIT
+                )
         except Exception as exc:
             logger.warning("Single-letter prefix warm-up failed: {}", exc)
         finally:
@@ -140,7 +141,7 @@ class HallelujahEngine:
             return []
         warm = self._prefix_warm_results.get(query)
         if warm is not None and (
-            len(warm) < PREFIX_LIMIT or len(warm) >= limit
+            len(warm) < POOL_LIMIT or len(warm) >= limit
         ):
             return list(warm[:limit])
         return self._query_prefix_on(self._get_db(), query, limit)
@@ -167,9 +168,21 @@ class HallelujahEngine:
             return []
         return row[0].split("\n")[:PINYIN_LIMIT]
 
+    def _ensure_suggest_data(self):
+        if self.spellchecker is not None:
+            return
+        with open(self.dict_dir / "fuzzy_soundex_encoded_words.json", "rb") as f:
+            fuzzy_dict = orjson.loads(f.read())
+        fuzzy_soundex = FuzzySoundex()
+        spellchecker = Speller()
+        self.fuzzy_soundex_dict = fuzzy_dict
+        self.fuzzy_soundex = fuzzy_soundex
+        self.spellchecker = spellchecker
+
     def _suggest(self, query: str) -> List[str]:
         if not query:
             return []
+        self._ensure_suggest_data()
         alternatives = self.spellchecker.get_candidates(query)
         alternatives.sort(key=lambda item: item[0], reverse=True)
         spell_words = [word for _, word in alternatives]
@@ -295,7 +308,7 @@ class HallelujahEngine:
                 if word in seen_words:
                     continue
                 seen_words.add(word)
-                if prefix and word.lower().startswith(query):
+                if word.lower().startswith(query):
                     commit_text = prefix + word[len(query):]
                 else:
                     commit_text = word

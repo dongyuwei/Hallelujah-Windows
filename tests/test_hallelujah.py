@@ -3,6 +3,7 @@ import os
 import shutil
 import sqlite3
 import string
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ from input_methods.hallelujah.ime_hallelujah import (  # noqa: E402
 )
 from input_methods.hallelujah.engine import (  # noqa: E402
     MAX_CANDIDATES,
+    POOL_LIMIT,
     PREFIX_LIMIT,
     Candidate,
     HallelujahEngine,
@@ -72,10 +74,20 @@ class HallelujahEngineTest(unittest.TestCase):
 
         self.addCleanup(restore)
 
-    def test_dictionaries_loaded(self):
+    def test_dictionaries_lazy_suggest_data_and_pinyin(self):
         self.assertEqual(self.engine._pinyin_words("nihao")[0], "你好")
         self.assertIn("algorithm", self.engine._pinyin_words("suanfa"))
-        self.assertTrue(self.engine.fuzzy_soundex_dict)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with HallelujahEngine(
+                substitutions_path=Path(tmp) / "s.json"
+            ) as eng:
+                self.assertIsNone(eng.spellchecker)
+                self.assertIsNone(eng.fuzzy_soundex_dict)
+                words = eng._suggest("aosome")
+                self.assertIn("awesome", words)
+                self.assertIsNotNone(eng.spellchecker)
+                self.assertTrue(eng.fuzzy_soundex_dict)
 
     def test_db_schema_has_pinyin_table_without_redundant_index(self):
         uri = f"{self.engine.db_path.resolve().as_uri()}?mode=ro&immutable=1"
@@ -90,8 +102,48 @@ class HallelujahEngineTest(unittest.TestCase):
             self.assertIn("cedict_pinyin", names)
             self.assertIn("sqlite_autoindex_words_1", names)
             self.assertNotIn("idx_word", names)
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            self.assertEqual(version, 3)
         finally:
             conn.close()
+
+        with open(self.engine.db_path, "rb") as f:
+            header = f.read(20)
+        self.assertEqual(header[18:20], b"\x01\x01")
+
+    def test_build_sqlite_script_idempotent(self):
+        script = REPO_ROOT / "dictionary" / "build-sqlite.py"
+        cedict = REPO_ROOT / "dictionary" / "cedict.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "words.sqlite3"
+            shutil.copy2(self.engine.db_path, dst)
+            sizes = []
+            for _ in range(2):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        "--db",
+                        str(dst),
+                        "--cedict",
+                        str(cedict),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                sizes.append(dst.stat().st_size)
+            self.assertEqual(sizes[0], sizes[1])
+
+            with HallelujahEngine(
+                db_path=dst, substitutions_path=Path(tmp) / "s.json"
+            ) as eng:
+                self.assertEqual(eng._pinyin_words("nihao")[0], "你好")
+                self.assertIn(
+                    "algorithm",
+                    [c.commit_text for c in eng.candidates("suanfa", limit=50)],
+                )
 
     def test_prefix_query_and_pinyin_and_spellcheck(self):
         hel = self.engine.candidates("hel")
@@ -303,7 +355,7 @@ class HallelujahEngineTest(unittest.TestCase):
                 ):
                     self.assertEqual(
                         engine._query_prefix("s"),
-                        engine._prefix_warm_results["s"],
+                        engine._prefix_warm_results["s"][:PREFIX_LIMIT],
                     )
 
     def test_engine_close_joins_background_warm_thread(self):
@@ -327,9 +379,32 @@ class HallelujahEngineTest(unittest.TestCase):
         )
 
         self.assertTrue(self.engine._prefix_warm_done.wait(timeout=15))
-        self.assertEqual(len(self.engine._prefix_warm_results["s"]), 10)
-        big = self.engine.candidates("s", limit=50)
-        self.assertGreater(len(big), 10)
+        warm_s = self.engine._prefix_warm_results["s"]
+        self.assertEqual(len(warm_s), POOL_LIMIT)
+
+        big = self.engine.candidates("s", limit=POOL_LIMIT)
+        self.assertEqual(len(big), POOL_LIMIT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with HallelujahEngine(
+                substitutions_path=Path(tmp) / "s.json"
+            ) as eng:
+                self.assertTrue(eng._prefix_warm_done.wait(timeout=15))
+                with mock.patch.object(
+                    eng,
+                    "_get_db",
+                    side_effect=AssertionError("pool warm hit should skip DB"),
+                ):
+                    self.assertEqual(
+                        eng._query_prefix("s", limit=POOL_LIMIT),
+                        eng._prefix_warm_results["s"],
+                    )
+                    self.assertEqual(
+                        eng._query_prefix("s", limit=MAX_CANDIDATES),
+                        eng._prefix_warm_results["s"][:MAX_CANDIDATES],
+                    )
+                beyond = eng._query_prefix("s", limit=POOL_LIMIT + 10)
+                self.assertEqual(len(beyond), POOL_LIMIT + 10)
 
 
 class HallelujahTextServiceTest(unittest.TestCase):
