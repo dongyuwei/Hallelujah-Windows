@@ -59,7 +59,7 @@ Windows CI 使用仓库内置虚拟环境解释器执行同一命令：`.\python
 
 ### Python 层代码结构与词库约定
 
-- `python/input_methods/hallelujah/engine.py`：纯查词引擎 `HallelujahEngine`，不依赖 TSF/Windows 环境变量；返回结构化 `Candidate(commit_text, display_text, source)`，把上屏文本与候选窗显示文本分离。SQLite 以 `mode=ro&immutable=1` 只读直连安装目录词库，不复制 DB、不生成 `-wal`/`-shm` 文件；查询与候选结果使用有界 `lru_cache` 缓存。词库只在首次创建引擎时懒加载一次，由同进程内所有输入法实例共享（不要在单个实例 `onDeactivate` 时关闭共享连接）。
+- `python/input_methods/hallelujah/engine.py`：纯查词引擎 `HallelujahEngine`，不依赖 TSF/Windows 环境变量；返回结构化 `Candidate(commit_text, display_text, source)`，把上屏文本与候选窗显示文本分离。SQLite 以 `mode=ro&immutable=1` 只读直连安装目录词库，不复制 DB、不生成 `-wal`/`-shm` 文件；前缀、纠错建议与释义查询使用有界 `lru_cache` 缓存；引擎创建后会启动一个后台守护线程（使用自己独立的只读 sqlite 连接）异步预热 `a`~`z` 26 个单字母前缀的词频前 10 结果（存入固定 26 键的 `self._prefix_warm_results` 字典，实测对象总占用约 18 KB，前台未命中时回退正常 SQL 查询而不阻塞等待）。词库只在首次创建引擎时懒加载一次，由同进程内所有输入法实例共享（不要在单个实例 `onDeactivate` 时关闭共享连接）。
 - `python/input_methods/hallelujah/ime_hallelujah.py`：PIME `TextService` 薄适配层，只负责按键分发、候选光标和 reply 组装。
 - `dict/words_with_frequency_and_translation_and_ipa.sqlite3` 已转为 `PRAGMA journal_mode=DELETE`。修改或重新生成词库时请保持 rollback journal（不要以 WAL 模式保存后再提交），否则只读直连语义会受影响。
 - 词库文件（`cedict.json`、`fuzzy_soundex_encoded_words.json`、上述 sqlite DB）是预生成资产，直接随仓库与安装包分发；运行时不会修改它们。安装包打包时已排除 `__pycache__`、`*.pyc` 和 sqlite sidecar 文件。

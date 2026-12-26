@@ -1,5 +1,7 @@
 import os
 import sqlite3
+import string
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -75,6 +77,12 @@ class HallelujahEngine:
 
         self.reload_substitutions(force=True)
 
+        self._prefix_warm_results: Dict[str, List[str]] = {}
+        self._warm_cancel = threading.Event()
+        self._prefix_warm_done = threading.Event()
+        self._warm_thread: Optional[threading.Thread] = None
+        self._start_prefix_warmup()
+
     def __enter__(self):
         return self
 
@@ -82,6 +90,11 @@ class HallelujahEngine:
         self.close()
 
     def close(self):
+        self._warm_cancel.set()
+        thread = self._warm_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5)
+        self._warm_thread = None
         if self._db_connection is not None:
             self._db_connection.close()
             self._db_connection = None
@@ -91,16 +104,50 @@ class HallelujahEngine:
 
     def _get_db(self) -> sqlite3.Connection:
         if self._db_connection is None:
-            uri = f"{self.db_path.resolve().as_uri()}?mode=ro&immutable=1"
-            self._db_connection = sqlite3.connect(
-                uri, uri=True, check_same_thread=False
-            )
+            self._db_connection = self._connect_readonly(self.db_path)
         return self._db_connection
+
+    @staticmethod
+    def _connect_readonly(db_path: Path) -> sqlite3.Connection:
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro&immutable=1"
+        return sqlite3.connect(uri, uri=True, check_same_thread=False)
+
+    def _start_prefix_warmup(self):
+        if self._warm_thread is not None:
+            return
+        self._warm_thread = threading.Thread(
+            target=self._warm_prefixes_worker,
+            name="hallelujah-prefix-warm",
+            daemon=True,
+        )
+        self._warm_thread.start()
+
+    def _warm_prefixes_worker(self):
+        conn = None
+        try:
+            conn = self._connect_readonly(self.db_path)
+            for ch in string.ascii_lowercase:
+                if self._warm_cancel.is_set():
+                    break
+                self._prefix_warm_results[ch] = self._query_prefix_on(conn, ch)
+        except Exception as exc:
+            logger.warning("Single-letter prefix warm-up failed: {}", exc)
+        finally:
+            if conn is not None:
+                conn.close()
+            self._prefix_warm_done.set()
 
     def _query_prefix(self, query: str) -> List[str]:
         if not query:
             return []
-        cursor = self._get_db().cursor()
+        warm = self._prefix_warm_results.get(query)
+        if warm is not None:
+            return list(warm)
+        return self._query_prefix_on(self._get_db(), query)
+
+    @staticmethod
+    def _query_prefix_on(conn: sqlite3.Connection, query: str) -> List[str]:
+        cursor = conn.cursor()
         cursor.execute(
             "SELECT word FROM words WHERE word >= ? AND word < ? "
             "ORDER BY frequency DESC LIMIT ?",

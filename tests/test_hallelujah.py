@@ -1,6 +1,8 @@
 import json
 import os
 import shutil
+import sqlite3
+import string
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,7 @@ from textService import COMMAND_LEFT_CLICK, KeyEvent  # noqa: E402
 from input_methods.hallelujah import ime_hallelujah  # noqa: E402
 from input_methods.hallelujah.engine import (  # noqa: E402
     MAX_CANDIDATES,
+    PREFIX_LIMIT,
     Candidate,
     HallelujahEngine,
 )
@@ -171,6 +174,47 @@ class HallelujahEngineTest(unittest.TestCase):
                 self.assertEqual(os.listdir(tmp), ["words.sqlite3"])
             finally:
                 os.chmod(dst, 0o644)
+
+    def test_background_prefix_warmup_populates_sorted_top10(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_path = Path(tmp) / "subs.json"
+            with HallelujahEngine(substitutions_path=sub_path) as engine:
+                self.assertTrue(engine._prefix_warm_done.wait(timeout=15))
+                self.assertEqual(
+                    set(engine._prefix_warm_results.keys()),
+                    set(string.ascii_lowercase),
+                )
+                self.assertEqual(len(engine._prefix_warm_results), 26)
+
+                ro_uri = f"{engine.db_path.resolve().as_uri()}?mode=ro"
+                ref_conn = sqlite3.connect(ro_uri, uri=True)
+                try:
+                    for ch in string.ascii_lowercase:
+                        expected = engine._query_prefix_on(ref_conn, ch)
+                        self.assertEqual(engine._query_prefix(ch), expected)
+                        self.assertTrue(1 <= len(expected) <= PREFIX_LIMIT)
+                finally:
+                    ref_conn.close()
+
+                engine._query_prefix_cached.cache_clear()
+                with mock.patch.object(
+                    engine,
+                    "_get_db",
+                    side_effect=AssertionError("warm hit should not touch shared DB"),
+                ):
+                    self.assertEqual(
+                        engine._query_prefix("s"),
+                        engine._prefix_warm_results["s"],
+                    )
+
+    def test_engine_close_joins_background_warm_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = HallelujahEngine(substitutions_path=Path(tmp) / "subs.json")
+            thread = engine._warm_thread
+            self.assertIsNotNone(thread)
+            engine.close()
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(engine._prefix_warm_done.is_set())
 
 
 class HallelujahTextServiceTest(unittest.TestCase):
