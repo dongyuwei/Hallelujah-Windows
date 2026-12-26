@@ -19,7 +19,7 @@
 
 # 下载安装
 
--   https://github.com/dongyuwei/Hallelujah-Windows/releases
+-   https://github.com/dongyuwei/Hallelujah-Windows/releases/latest
 
 # 注意事项
 > [!WARNING]
