@@ -21,6 +21,9 @@ from loguru import logger  # noqa: E402
 from textService import COMMAND_LEFT_CLICK, KeyEvent  # noqa: E402
 
 from input_methods.hallelujah import ime_hallelujah  # noqa: E402
+from input_methods.hallelujah.ime_hallelujah import (  # noqa: E402
+    PAGE_SIZE,
+)
 from input_methods.hallelujah.engine import (  # noqa: E402
     MAX_CANDIDATES,
     PREFIX_LIMIT,
@@ -32,7 +35,9 @@ from hallelujah_keys import (  # noqa: E402
     VK_BACK,
     VK_DOWN,
     VK_ESCAPE,
+    VK_NEXT,
     VK_OEM_3,
+    VK_PRIOR,
     VK_RETURN,
     VK_SPACE,
     VK_UP,
@@ -311,6 +316,22 @@ class HallelujahEngineTest(unittest.TestCase):
             self.assertTrue(engine._prefix_warm_done.is_set())
 
 
+    def test_pool_limit_up_to_50_and_warm_dict_not_truncating(self):
+        items50 = self.engine.candidates("he", limit=50)
+        items9 = self.engine.candidates("he", limit=9)
+        self.assertGreater(len(items50), 9)
+        self.assertLessEqual(len(items50), 50)
+        self.assertEqual(
+            [c.commit_text for c in items50[:9]],
+            [c.commit_text for c in items9],
+        )
+
+        self.assertTrue(self.engine._prefix_warm_done.wait(timeout=15))
+        self.assertEqual(len(self.engine._prefix_warm_results["s"]), 10)
+        big = self.engine.candidates("s", limit=50)
+        self.assertGreater(len(big), 10)
+
+
 class HallelujahTextServiceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -428,6 +449,102 @@ class HallelujahTextServiceTest(unittest.TestCase):
 
         after = self.type_text("w")
         self.assertEqual(after["compositionString"], "w")
+
+    def test_pagination_via_page_keys_and_number_selection(self):
+        reply = self.type_text("he")
+        pool = list(self.service._all_candidate_items)
+        self.assertGreater(len(pool), PAGE_SIZE)
+        self.assertEqual(
+            self.service.candidateList,
+            [c.display_text for c in pool[:PAGE_SIZE]],
+        )
+
+        pg = self.key_down(VK_NEXT)
+        self.assertEqual(self.service._candidate_page, 1)
+        self.assertEqual(self.service.candidateCursor, 0)
+        self.assertEqual(
+            pg["candidateList"],
+            [c.display_text for c in pool[PAGE_SIZE : 2 * PAGE_SIZE]],
+        )
+        self.assertLessEqual(len(pg["candidateList"]), PAGE_SIZE)
+
+        self.key_down(VK_DOWN)
+        self.key_down(VK_DOWN)
+        self.assertEqual(self.service.candidateCursor, 2)
+        self.key_down(VK_PRIOR)
+        self.assertEqual(self.service._candidate_page, 0)
+        self.key_down(VK_DOWN)
+        self.assertEqual(self.service.candidateCursor, 1)
+        top_pgup = self.key_down(VK_PRIOR)
+        self.assertTrue(top_pgup["return"])
+        self.assertEqual(self.service._candidate_page, 0)
+        self.assertEqual(self.service.candidateCursor, 1)
+
+        self.key_down(VK_NEXT)
+        page2_first = pool[PAGE_SIZE].commit_text
+        sel = self.key_down(ord("1"), char_code=ord("1"))
+        self.assertEqual(sel["commitString"], page2_first + " ")
+        self.assertEqual(self.service._all_candidate_items, [])
+        self.assertEqual(self.service._candidate_page, 0)
+
+    def test_up_down_auto_page_smooth_landings_and_no_wrap(self):
+        self.type_text("he")
+        pool = list(self.service._all_candidate_items)
+        pool_len = len(pool)
+        self.assertGreater(pool_len, 2 * PAGE_SIZE)
+
+        for _ in range(PAGE_SIZE - 1):
+            self.key_down(VK_DOWN)
+        self.assertEqual(self.service._candidate_page, 0)
+        self.assertEqual(self.service.candidateCursor, PAGE_SIZE - 1)
+
+        self.key_down(VK_DOWN)
+        self.assertEqual(self.service._candidate_page, 1)
+        self.assertEqual(self.service.candidateCursor, 0)
+        self.assertEqual(self.service._candidate_items[0].commit_text, pool[PAGE_SIZE].commit_text)
+
+        self.key_down(VK_UP)
+        self.assertEqual(self.service._candidate_page, 0)
+        self.assertEqual(self.service.candidateCursor, PAGE_SIZE - 1)
+        self.assertEqual(
+            self.service._candidate_items[self.service.candidateCursor].commit_text,
+            pool[PAGE_SIZE - 1].commit_text,
+        )
+
+        for _ in range(pool_len + 5):
+            self.key_down(VK_UP)
+        self.assertEqual(self.service._candidate_page, 0)
+        self.assertEqual(self.service.candidateCursor, 0)
+
+        for _ in range(pool_len + 5):
+            self.key_down(VK_DOWN)
+        expected_page, expected_cursor = divmod(pool_len - 1, PAGE_SIZE)
+        self.assertEqual(self.service._candidate_page, expected_page)
+        self.assertEqual(self.service.candidateCursor, expected_cursor)
+
+        last_commit = pool[pool_len - 1].commit_text
+        self.key_down(VK_DOWN)
+        self.assertEqual(self.service._candidate_page, expected_page)
+        self.assertEqual(self.service.candidateCursor, expected_cursor)
+        enter = self.key_down(VK_RETURN)
+        self.assertEqual(enter["commitString"], last_commit)
+
+    def test_typing_and_escape_reset_page_and_list_stays_within_selkeys(self):
+        self.type_text("he")
+        self.key_down(VK_NEXT)
+        self.key_down(VK_NEXT)
+        self.assertEqual(self.service._candidate_page, 2)
+
+        typed = self.key_down(ord("L"), char_code=ord("l"))
+        self.assertEqual(typed["compositionString"], "hel")
+        self.assertEqual(self.service._candidate_page, 0)
+        self.assertLessEqual(len(typed["candidateList"]), PAGE_SIZE)
+
+        self.key_down(VK_NEXT)
+        esc = self.key_down(VK_ESCAPE)
+        self.assertFalse(esc["showCandidates"])
+        self.assertEqual(self.service._all_candidate_items, [])
+        self.assertEqual(self.service._candidate_page, 0)
 
     def test_backspace_and_arrow_cursor(self):
         self.type_text("hel")

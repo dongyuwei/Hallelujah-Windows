@@ -17,6 +17,8 @@ for _p in (str(PYTHON_DIR), str(TESTS_DIR)):
 
 from hallelujah_keys import (  # noqa: E402
     VK_ESCAPE,
+    VK_NEXT,
+    VK_PRIOR,
     VK_RETURN,
     VK_SPACE,
     build_key_msg,
@@ -192,6 +194,13 @@ class HallelujahIPCProcessTest(unittest.TestCase):
         typed = self.type_text(client_a, "hel")
         self.assertEqual(typed["compositionString"], "hel")
         self.assertTrue(typed["showCandidates"])
+
+        page1 = self.key_down(client_a, VK_NEXT)
+        self.assertTrue(page1.get("return"))
+        self.assertLessEqual(len(page1["candidateList"]), 9)
+        self.assertNotEqual(page1["candidateList"], typed["candidateList"])
+        page0 = self.key_down(client_a, VK_PRIOR)
+        self.assertEqual(page0["candidateList"], typed["candidateList"])
 
         for ch in ("V", "C"):
             ctrl_reply = self.key_down(

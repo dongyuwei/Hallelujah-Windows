@@ -14,7 +14,7 @@
 4. 支持按拼音来输出对应英文。如输入`suanfa`，输入法会候选词中会显示 `algorithm`。
 5. 支持按英文单词的模糊音来输入。 如输入 `kerrage` 可以得到 `courage` 候选词，也可以输入 `aosome` 或者 `ausome` 来得 `awesome` 候选词。
 6. 具备 Text-Expander 功能。本输入法会自动读取用户目录下的 `C:\Users\<user>\hallelujah.json` 文件，例如 `{"yem":"you expand me"}`，输入 `yem` 时首选就是 `you expand me`。值也可以写成字符串数组提供多个候选，如 `{"todo":["fix [bug] now","fix issue"]}`。修改并保存该文件后会按文件修改时间自动热加载，无需重启输入法进程；JSON 解析失败时会保留上一份有效配置并写警告日志。匹配时不区分缩写大小写，按原文本整串上屏（包含 `[` 等符号也不会被截断）。
-7. 选词与上屏方式：数字键 `1`~`9` 和 `Space` 空格键提交当前/指定候选并自动在末尾附加一个空格；`Enter` 回车键提交但不附加空格；`Esc` 取消当前组合并关闭候选窗，不上屏未提交内容；`Backspace` 逐字删除组合串。组合中按 `0` 或超出候选数量的数字键时，会把该数字追加到当前选中候选后一起提交，不会丢弃已输入内容；未在组合状态时数字键直接交给应用程序输入。组合中按 `Ctrl+C/V/X` 等 `Ctrl` 组合键或 `Alt` 组合键不会拦截，直接交给应用程序处理。
+7. 选词与上屏方式：数字键 `1`~`9` 选当前页的对应候选、`Space` 空格键提交当前高亮候选，二者都会在末尾附加一个空格；`Enter` 回车键提交当前高亮候选但不附加空格；`Esc` 取消当前组合并关闭候选窗，不上屏未提交内容；`Backspace` 逐字删除组合串。翻页：候选池最多合并去重后保留 50 个候选（按前缀、自定义短语、原文、纠错/模糊音/拼音顺序排列，不足 50 按实际数量分页），每页 9 个（受数字选词键 `1`~`9` 数量限制，与 PIME `cinbase` 一致在 Python 侧切片分页）；`PageDown`/`PageUp` 整页向下/向上翻页（光标落在目标页第 1 项，到首末页不循环），按 `Up`/`Left` 或 `Down`/`Right` 移动高亮光标，越过当前页边界时自动翻到相邻页（向上跨页落在上一页最后一项、向下跨页落在下一页第一项，到全局首尾不循环）。修改输入串或提交后页码自动回到第 1 页。组合中按 `0` 或超出当前页候选数量的数字键时，会把该数字追加到当前高亮候选后一起提交，不会丢弃已输入内容；未在组合状态时数字键和翻页键直接交给应用程序输入。组合中按 `Ctrl+C/V/X` 等 `Ctrl` 组合键或 `Alt` 组合键不会拦截，直接交给应用程序处理。
 8. 用户可以按 ``` ctrl + ` ``` 组合键（或点击语言栏上的 `IPA` 切换按钮）来隐藏/显示 IPA 音标和单词翻译，该设置在同一个后端进程内跨应用共享。空闲未输入时按 ``` ctrl + ` ``` 只切换显示设置，不会弹出候选窗。 User can toggle the IPA and translation with ``` ctrl + ` ``` key combination or the `IPA` language bar button.
 
 # 下载安装
@@ -60,7 +60,7 @@ Windows CI 使用仓库内置虚拟环境解释器执行同一命令：`.\python
 ### Python 层代码结构与词库约定
 
 - `python/input_methods/hallelujah/engine.py`：纯查词引擎 `HallelujahEngine`，不依赖 TSF/Windows 环境变量；返回结构化 `Candidate(commit_text, display_text, source)`，把上屏文本与候选窗显示文本分离。SQLite 以 `mode=ro&immutable=1` 只读直连安装目录词库，不复制 DB、不生成 `-wal`/`-shm` 文件。前缀和纠错建议结果使用有界 `lru_cache` 缓存；释义按单词做有界 `OrderedDict` 缓存（最多 4096 词，每次只把未命中单词合并成一次 `IN` 批量查询，未收录词也缓存空值）；当前缀匹配已填满候选窗（9 个）时不再计算后续纠错/模糊音建议（结果与全量合并截断完全一致）。引擎创建后会启动一个后台守护线程（使用自己独立的只读 sqlite 连接）异步预热 `a`~`z` 26 个单字母前缀的词频前 10 结果（存入固定 26 键的 `self._prefix_warm_results` 字典，实测对象总占用约 18 KB，前台未命中时回退正常 SQL 查询而不阻塞等待）。词库只在首次创建引擎时懒加载一次，由同进程内所有输入法实例共享（不要在单个实例 `onDeactivate` 时关闭共享连接）。
-- `python/input_methods/hallelujah/ime_hallelujah.py`：PIME `TextService` 薄适配层，只负责按键分发、候选光标和 reply 组装。
+- `python/input_methods/hallelujah/ime_hallelujah.py`：PIME `TextService` 薄适配层，只负责按键分发、候选光标、分页切片和 reply 组装。PIME 的 C++ 候选窗要求 `candidateList` 数量不超过 `selKeys` 数量（`PIMETextService.cpp` 有 `assert(candidates_.size() <= selKeys_.size())`），所以完整候选池（最多 50 个 `Candidate`）保存在 Python 的 `self._all_candidate_items` 中，每次只把当前页最多 9 条 `display_text` 传给 `setCandidateList`。
 - 词库 schema（`words` + `cedict_pinyin` 两张表，`word` 与 `pinyin` 均为主键索引，无冗余 `idx_word`）与 Mac 端 `hallelujahIM` 的 v3 schema 对齐，`PRAGMA journal_mode=DELETE`、`user_version=3`。拼音词条存于 `cedict_pinyin` 表（主键索引查询），运行时不再加载 `cedict.json` 进内存（节省约 57 MB Python 常驻对象）。
 - 运行时随安装包分发的词库文件在 `python/input_methods/hallelujah/dict/` 下（`words_with_frequency_and_translation_and_ipa.sqlite3` 和 `fuzzy_soundex_encoded_words.json`），运行时不会修改它们；安装包打包时已排除 `__pycache__`、`*.pyc` 和 sqlite sidecar 文件。
 - 拼音源文件 `cedict.json` 放在仓库根目录 `dictionary/` 下（只作构建输入，**不打包进安装包**）。修改拼音数据后执行 `python3 dictionary/build-sqlite.py` 重新构建运行时 DB（自动导入 `cedict_pinyin`、去 `idx_word`、`VACUUM` 并保持 `journal_mode=DELETE` 与 `user_version`；脚本可重复执行）。

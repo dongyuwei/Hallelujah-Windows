@@ -135,21 +135,25 @@ class HallelujahEngine:
                 conn.close()
             self._prefix_warm_done.set()
 
-    def _query_prefix(self, query: str) -> List[str]:
-        if not query:
+    def _query_prefix(self, query: str, limit: int = PREFIX_LIMIT) -> List[str]:
+        if not query or limit <= 0:
             return []
         warm = self._prefix_warm_results.get(query)
-        if warm is not None:
-            return list(warm)
-        return self._query_prefix_on(self._get_db(), query)
+        if warm is not None and (
+            len(warm) < PREFIX_LIMIT or len(warm) >= limit
+        ):
+            return list(warm[:limit])
+        return self._query_prefix_on(self._get_db(), query, limit)
 
     @staticmethod
-    def _query_prefix_on(conn: sqlite3.Connection, query: str) -> List[str]:
+    def _query_prefix_on(
+        conn: sqlite3.Connection, query: str, limit: int = PREFIX_LIMIT
+    ) -> List[str]:
         cursor = conn.cursor()
         cursor.execute(
             "SELECT word FROM words WHERE word >= ? AND word < ? "
             "ORDER BY frequency DESC, word ASC LIMIT ?",
-            (query, query + "\uffff", PREFIX_LIMIT),
+            (query, query + "\uffff", limit),
         )
         return [row[0] for row in cursor.fetchall()]
 
@@ -257,9 +261,15 @@ class HallelujahEngine:
         self._substitutions_mtime_ns = mtime_ns
         return True
 
-    def candidates(self, prefix: str, show_ipa: Optional[bool] = None) -> List[Candidate]:
-        if not prefix:
+    def candidates(
+        self,
+        prefix: str,
+        show_ipa: Optional[bool] = None,
+        limit: int = MAX_CANDIDATES,
+    ) -> List[Candidate]:
+        if not prefix or limit <= 0:
             return []
+        pool_limit = limit
         if show_ipa is None:
             show_ipa = self.show_ipa
 
@@ -270,7 +280,7 @@ class HallelujahEngine:
 
         def add_candidate(commit_text: str, source: str, db_word: Optional[str]):
             if (
-                len(selected) >= MAX_CANDIDATES
+                len(selected) >= pool_limit
                 or not commit_text
                 or commit_text in seen_commit
             ):
@@ -280,7 +290,7 @@ class HallelujahEngine:
 
         def add_words(words):
             for word in words:
-                if len(selected) >= MAX_CANDIDATES:
+                if len(selected) >= pool_limit:
                     break
                 if word in seen_words:
                     continue
@@ -292,13 +302,13 @@ class HallelujahEngine:
                 add_candidate(commit_text, "word", word)
 
         for value in _substitution_values(self.substitutions.get(query)):
-            if len(selected) >= MAX_CANDIDATES:
+            if len(selected) >= pool_limit:
                 break
             add_candidate(value, "substitution", None)
 
         add_candidate(prefix, "input", query)
-        add_words(self._query_prefix_cached(query))
-        if len(selected) < MAX_CANDIDATES:
+        add_words(self._query_prefix_cached(query, pool_limit))
+        if len(selected) < pool_limit:
             add_words(self._suggest_cached(query))
 
         lookup_words = tuple(
