@@ -389,7 +389,7 @@ SectionGroup /e $(PYTHON_SECTION_GROUP) python_section_group
 		Section $(HALLELUHAH) Hallelujah
 			SectionIn 1 2
 			SetOutPath "$INSTDIR\python\input_methods\hallelujah"
-			File /r "..\python\input_methods\hallelujah\*.*"
+			File /r /x __pycache__ /x *.pyc /x *.sqlite3-wal /x *.sqlite3-shm "..\python\input_methods\hallelujah\*.*"
 			StrCpy $INST_PYTHON "True"
 		SectionEnd
 

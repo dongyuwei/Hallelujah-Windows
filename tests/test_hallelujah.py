@@ -1,0 +1,418 @@
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
+PYTHON_DIR = REPO_ROOT / "python"
+for _p in (str(PYTHON_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import keycodes  # noqa: E402
+from loguru import logger  # noqa: E402
+from textService import COMMAND_LEFT_CLICK, KeyEvent  # noqa: E402
+
+from input_methods.hallelujah import ime_hallelujah  # noqa: E402
+from input_methods.hallelujah.engine import (  # noqa: E402
+    MAX_CANDIDATES,
+    Candidate,
+    HallelujahEngine,
+)
+
+from hallelujah_keys import (  # noqa: E402
+    VK_BACK,
+    VK_DOWN,
+    VK_ESCAPE,
+    VK_OEM_3,
+    VK_RETURN,
+    VK_SPACE,
+    VK_UP,
+    build_key_msg,
+)
+
+
+def setUpModule():
+    logger.remove()
+
+
+class HallelujahEngineTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = HallelujahEngine()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def setUp(self):
+        self.engine.show_ipa = True
+
+    def use_substitutions_file(self, path):
+        old_path = self.engine.substitutions_path
+        self.engine.substitutions_path = Path(path)
+        self.engine.reload_substitutions(force=True)
+
+        def restore():
+            self.engine.substitutions_path = old_path
+            self.engine.reload_substitutions(force=True)
+
+        self.addCleanup(restore)
+
+    def test_dictionaries_loaded(self):
+        self.assertIn("nihao", self.engine.pinyin_dict)
+        self.assertTrue(self.engine.fuzzy_soundex_dict)
+
+    def test_prefix_query_and_pinyin_and_spellcheck(self):
+        hel = self.engine.candidates("hel")
+        self.assertLessEqual(len(hel), MAX_CANDIDATES)
+        self.assertEqual(hel[0].commit_text, "hel")
+        self.assertIn("help", [c.commit_text for c in hel])
+
+        pinyin = self.engine.candidates("pinyin")
+        self.assertIn("拼音", [c.commit_text for c in pinyin])
+
+        fuzzy = self.engine.candidates("aosome")
+        self.assertIn("awesome", [c.commit_text for c in fuzzy])
+
+    def test_empty_prefix_returns_no_candidates(self):
+        self.assertEqual(self.engine.candidates(""), [])
+
+    def test_candidate_limits_and_dedup(self):
+        for query in ("h", "sh", "hello", "suanfa", "hezuo", "aosome"):
+            items = self.engine.candidates(query)
+            self.assertLessEqual(len(items), MAX_CANDIDATES)
+            commits = [c.commit_text for c in items]
+            self.assertEqual(len(commits), len(set(commits)))
+            for item in items:
+                self.assertIsInstance(item, Candidate)
+                self.assertFalse(item.display_text.endswith(" "))
+                self.assertLessEqual(len(item.display_text), 50)
+
+    def test_show_ipa_toggles_display_without_changing_commit(self):
+        shown = self.engine.candidates("hello", show_ipa=True)
+        self.assertEqual(shown[0].commit_text, "hello")
+        self.assertIn("[", shown[0].display_text)
+        self.assertIn("]", shown[0].display_text)
+
+        hidden = self.engine.candidates("hello", show_ipa=False)
+        self.assertEqual([c.commit_text for c in shown], [c.commit_text for c in hidden])
+        for item in hidden:
+            self.assertEqual(item.display_text, item.commit_text)
+
+    def test_case_preserved_for_prefix_matches(self):
+        items = self.engine.candidates("Hel")
+        self.assertEqual(items[0].commit_text, "Hel")
+        self.assertIn("Help", [c.commit_text for c in items])
+
+    def test_substitution_brackets_and_multiple_values(self):
+        with mock.patch.object(
+            self.engine,
+            "substitutions",
+            {"todo": ["fix [bug] now", "fix issue"]},
+        ):
+            items = self.engine.candidates("todo")
+            self.assertEqual(items[0].commit_text, "fix [bug] now")
+            self.assertEqual(items[0].display_text, "fix [bug] now")
+            self.assertEqual(items[0].source, "substitution")
+            self.assertEqual(items[1].commit_text, "fix issue")
+
+    def test_substitutions_reload_mtime_missing_and_invalid_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_file = Path(tmp) / "hallelujah.json"
+            sub_file.write_text(json.dumps({"yem": "you expand me"}), encoding="utf-8")
+            self.use_substitutions_file(sub_file)
+
+            self.assertEqual(
+                self.engine.candidates("yem")[0].commit_text, "you expand me"
+            )
+            self.assertFalse(self.engine.reload_substitutions())
+
+            sub_file.write_text(
+                json.dumps({"yem": "you expand me now"}), encoding="utf-8"
+            )
+            current_mtime = sub_file.stat().st_mtime_ns
+            os.utime(sub_file, ns=(current_mtime + 1_000_000, current_mtime + 1_000_000))
+            self.assertTrue(self.engine.reload_substitutions())
+            self.assertEqual(
+                self.engine.candidates("yem")[0].commit_text, "you expand me now"
+            )
+
+            sub_file.write_text("{not valid json", encoding="utf-8")
+            current_mtime = sub_file.stat().st_mtime_ns
+            os.utime(sub_file, ns=(current_mtime + 2_000_000, current_mtime + 2_000_000))
+            self.assertFalse(self.engine.reload_substitutions())
+            self.assertEqual(
+                self.engine.candidates("yem")[0].commit_text, "you expand me now"
+            )
+
+            sub_file.unlink()
+            self.assertTrue(self.engine.reload_substitutions())
+            self.assertEqual(self.engine.substitutions, {})
+
+    def test_readonly_db_open_creates_no_sidecar_or_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.engine.db_path
+            dst = Path(tmp) / "words.sqlite3"
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o444)
+
+            try:
+                with HallelujahEngine(db_path=dst) as ro_engine:
+                    items = ro_engine.candidates("hello")
+                    self.assertEqual(items[0].commit_text, "hello")
+                    self.assertTrue(len(items) > 1)
+
+                self.assertEqual(os.listdir(tmp), ["words.sqlite3"])
+            finally:
+                os.chmod(dst, 0o644)
+
+
+class HallelujahTextServiceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = HallelujahEngine()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def setUp(self):
+        self.engine.show_ipa = True
+        self.engine.substitutions = {}
+        self.service = self.make_service()
+
+    def make_service(self):
+        service = ime_hallelujah.HallelujahTextService({}, engine=self.engine)
+        service.handleRequest(
+            {"method": "onActivate", "isKeyboardOpen": True, "seqNum": 0}
+        )
+        return service
+
+    def handle(self, msg):
+        return self.service.handleRequest(msg)
+
+    def key_down(self, key_code, char_code=None, **kwargs):
+        msg = build_key_msg(key_code, char_code=char_code, **kwargs)
+        filter_reply = self.handle({**msg, "method": "filterKeyDown"})
+        if filter_reply.get("return"):
+            return self.handle({**msg, "method": "onKeyDown"})
+        return filter_reply
+
+    def type_text(self, text):
+        last = {}
+        for ch in text:
+            last = self.key_down(ord(ch.upper()), char_code=ord(ch))
+        return last
+
+    def test_key_codes_match_keycodes_module(self):
+        for name in ("VK_BACK", "VK_RETURN", "VK_ESCAPE", "VK_SPACE", "VK_UP", "VK_OEM_3"):
+            self.assertEqual(globals()[name], getattr(keycodes, name))
+
+    def test_import_has_no_user_dir_side_effects(self):
+        self.assertIsNone(ime_hallelujah._default_engine)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {"USERPROFILE": tmp, "userprofile": tmp, "LOCALAPPDATA": tmp},
+            ):
+                fresh = ime_hallelujah.HallelujahTextService({}, engine=self.engine)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+                self.assertIsNotNone(fresh)
+
+    def test_typing_and_enter_space_digit_commit_rules(self):
+        reply = self.type_text("hello")
+        self.assertEqual(reply["compositionString"], "hello")
+        self.assertTrue(reply["showCandidates"])
+
+        enter_reply = self.key_down(VK_RETURN)
+        self.assertEqual(enter_reply["commitString"], "hello")
+        self.assertEqual(enter_reply["compositionString"], "")
+
+        self.type_text("hello")
+        space_reply = self.key_down(VK_SPACE, char_code=ord(" "))
+        self.assertEqual(space_reply["commitString"], "hello ")
+        self.assertEqual(space_reply["compositionString"], "")
+
+        self.type_text("hello")
+        first_word = self.service._candidate_items[1].commit_text
+        num_reply = self.key_down(ord("2"), char_code=ord("2"))
+        self.assertEqual(num_reply["commitString"], first_word + " ")
+        self.assertEqual(num_reply["compositionString"], "")
+
+    def test_ctrl_and_alt_keys_pass_through_while_composing(self):
+        self.type_text("hel")
+        for ch in ("c", "v", "x", "a", "z"):
+            msg = build_key_msg(ord(ch.upper()), ctrl=True)
+            self.assertFalse(self.handle({**msg, "method": "filterKeyDown"})["return"])
+            direct = self.service.onKeyDown(KeyEvent(msg))
+            self.assertFalse(direct)
+            self.assertEqual(self.service.compositionString, "hel")
+
+        alt_msg = build_key_msg(ord("F"), alt=True)
+        self.assertFalse(
+            self.handle({**alt_msg, "method": "filterKeyDown"})["return"]
+        )
+        self.assertFalse(self.service.onKeyDown(KeyEvent(alt_msg)))
+        self.assertEqual(self.service.compositionString, "hel")
+
+    def test_idle_digits_and_special_keys_not_intercepted(self):
+        for key_code, char_code in ((ord("5"), ord("5")), (VK_SPACE, 32), (VK_RETURN, 13)):
+            msg = build_key_msg(key_code, char_code=char_code)
+            self.assertFalse(
+                self.handle({**msg, "method": "filterKeyDown"})["return"]
+            )
+
+    def test_out_of_range_and_zero_digits_keep_composition(self):
+        self.type_text("xylophoneq")
+        reply = self.key_down(ord("9"), char_code=ord("9"))
+        self.assertEqual(reply.get("commitString"), "xylophoneq9")
+        self.assertEqual(reply["compositionString"], "")
+
+        self.type_text("hel")
+        zero_reply = self.key_down(ord("0"), char_code=ord("0"))
+        self.assertEqual(zero_reply.get("commitString"), "hel0")
+        self.assertEqual(zero_reply["compositionString"], "")
+
+    def test_escape_cancels_without_committing(self):
+        self.type_text("hell")
+        reply = self.key_down(VK_ESCAPE)
+        self.assertTrue(reply["return"])
+        self.assertEqual(reply["compositionString"], "")
+        self.assertFalse(reply["showCandidates"])
+        self.assertNotIn("commitString", reply)
+        self.assertFalse(self.service.isComposing())
+
+        after = self.type_text("w")
+        self.assertEqual(after["compositionString"], "w")
+
+    def test_backspace_and_arrow_cursor(self):
+        self.type_text("hel")
+        self.key_down(VK_DOWN)
+        self.key_down(VK_DOWN)
+        self.assertEqual(self.service.candidateCursor, 2)
+
+        self.key_down(ord("L"), char_code=ord("l"))
+        self.assertEqual(self.service.candidateCursor, 0)
+
+        back = self.key_down(VK_BACK)
+        self.assertEqual(back["compositionString"], "hel")
+        self.key_down(VK_BACK)
+        self.key_down(VK_BACK)
+        empty = self.key_down(VK_BACK)
+        self.assertEqual(empty["compositionString"], "")
+        self.assertFalse(self.service.isComposing())
+
+    def test_ctrl_oem3_toggle_idle_and_composing(self):
+        idle_toggle = self.key_down(VK_OEM_3, ctrl=True)
+        self.assertTrue(idle_toggle["return"])
+        self.assertFalse(self.engine.show_ipa)
+        self.assertNotIn("showCandidates", idle_toggle)
+        self.assertFalse(self.service.isComposing())
+        self.assertIn("changeButton", idle_toggle)
+        self.assertFalse(idle_toggle["changeButton"][0]["toggled"])
+
+        self.type_text("hello")
+        shown_before = list(self.service.candidateList)
+        composing_toggle = self.key_down(VK_OEM_3, ctrl=True)
+        self.assertTrue(self.engine.show_ipa)
+        self.assertEqual(composing_toggle["compositionString"], "hello")
+        self.assertNotEqual(composing_toggle["candidateList"], shown_before)
+
+    def test_language_bar_toggle_button(self):
+        service = self.service
+        service.onActivate()
+        add_reply = service.currentReply
+        self.assertEqual(len(add_reply["addButton"]), 1)
+        self.assertEqual(add_reply["addButton"][0]["type"], "toggle")
+        service.currentReply = {}
+
+        reply = service.handleRequest(
+            {
+                "method": "onCommand",
+                "id": ime_hallelujah.COMMAND_TOGGLE_IPA,
+                "type": COMMAND_LEFT_CLICK,
+            }
+        )
+        self.assertTrue(reply["success"])
+        self.assertFalse(self.engine.show_ipa)
+        self.assertFalse(reply["changeButton"][0]["toggled"])
+
+    def test_composition_terminated_resets_candidate_state(self):
+        self.type_text("hel")
+        reply = self.handle(
+            {"method": "onCompositionTerminated", "forced": False, "seqNum": 99}
+        )
+        self.assertTrue(reply["success"])
+        self.assertEqual(reply["compositionString"], "")
+        self.assertFalse(reply["showCandidates"])
+        self.assertEqual(reply["candidateList"], [])
+        self.assertFalse(self.service.isComposing())
+
+        after = self.type_text("a")
+        self.assertEqual(after["compositionString"], "a")
+
+    def test_shared_engine_survives_other_instance_deactivate(self):
+        other = ime_hallelujah.HallelujahTextService({}, engine=self.engine)
+        other.handleRequest(
+            {"method": "onActivate", "isKeyboardOpen": True, "seqNum": 1}
+        )
+        other.currentReply = {}
+
+        self.type_text("hel")
+        self.handle({"method": "onDeactivate", "seqNum": 2})
+        self.assertEqual(self.service.compositionString, "")
+        self.assertFalse(self.service.showCandidates)
+        other_reply = other.handleRequest(
+            {"method": "onDeactivate", "seqNum": 3}
+        )
+        self.assertIn("removeButton", other_reply)
+
+        fresh = self.make_service()
+        reply = fresh.handleRequest(
+            {
+                **build_key_msg(ord("H"), char_code=ord("h")),
+                "method": "onKeyDown",
+            }
+        )
+        self.assertEqual(reply["compositionString"], "h")
+        self.assertTrue(len(reply["candidateList"]) > 1)
+
+    def test_substitutions_hot_reload_via_handle_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_file = Path(tmp) / "hallelujah.json"
+            sub_file.write_text(json.dumps({"yem": "you expand me"}), encoding="utf-8")
+            old_path = self.engine.substitutions_path
+            self.engine.substitutions_path = sub_file
+            self.engine.reload_substitutions(force=True)
+            self.addCleanup(self._restore_subs, old_path)
+
+            self.type_text("yem")
+            self.assertEqual(
+                self.service._candidate_items[0].commit_text, "you expand me"
+            )
+            self.key_down(VK_RETURN)
+            self.assertEqual(self.service.compositionString, "")
+
+            sub_file.write_text(json.dumps({"yem": "brand new"}), encoding="utf-8")
+            mtime = sub_file.stat().st_mtime_ns
+            os.utime(sub_file, ns=(mtime + 1_000_000, mtime + 1_000_000))
+
+            typed = self.type_text("yem")
+            self.assertEqual(
+                self.service._candidate_items[0].commit_text, "brand new"
+            )
+            self.assertEqual(typed["compositionString"], "yem")
+
+    def _restore_subs(self, old_path):
+        self.engine.substitutions_path = old_path
+        self.engine.reload_substitutions(force=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

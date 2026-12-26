@@ -24,8 +24,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: 'true'
-      - name: Unit tests
-        run: .\python\python3\virtualenv\Scripts\python.exe .\python\input_methods\hallelujah\test.py
+      - name: Unit tests and IPC smoke tests
+        run: .\python\python3\virtualenv\Scripts\python.exe -m unittest discover -s tests -p "test_hallelujah*.py" -v
       - name: Install NSIS
         shell: bash
         run: choco install nsis -y --no-progress

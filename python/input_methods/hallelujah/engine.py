@@ -1,0 +1,248 @@
+import os
+import sqlite3
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import orjson
+import textdistance
+from autocorrect import Speller
+from loguru import logger
+from pyphonetics import FuzzySoundex
+
+MAX_CANDIDATES = 9
+PREFIX_LIMIT = 10
+SPELL_LIMIT = 3
+PINYIN_LIMIT = 3
+PHONETIC_MIN_LEN = 4
+MAX_DISPLAY_LEN = 50
+CACHE_SIZE = 512
+DB_FILENAME = "words_with_frequency_and_translation_and_ipa.sqlite3"
+
+
+@dataclass(frozen=True)
+class Candidate:
+    commit_text: str
+    display_text: str
+    source: str = "word"
+
+
+def default_substitutions_path() -> Path:
+    home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home())
+    return Path(home) / "hallelujah.json"
+
+
+def _substitution_values(value) -> List[str]:
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str) and item]
+    return []
+
+
+class HallelujahEngine:
+    def __init__(self, dict_dir=None, db_path=None, substitutions_path=None):
+        base_dir = Path(__file__).resolve().parent
+        self.dict_dir = Path(dict_dir) if dict_dir is not None else base_dir / "dict"
+        self.db_path = (
+            Path(db_path) if db_path is not None else self.dict_dir / DB_FILENAME
+        )
+        self.substitutions_path = (
+            Path(substitutions_path)
+            if substitutions_path is not None
+            else default_substitutions_path()
+        )
+        self.show_ipa = True
+        self.substitutions: Dict[str, List[str]] = {}
+        self._substitutions_loaded = False
+        self._substitutions_mtime_ns: Optional[int] = None
+        self._db_connection: Optional[sqlite3.Connection] = None
+
+        with open(self.dict_dir / "cedict.json", "rb") as f:
+            self.pinyin_dict = orjson.loads(f.read())
+        with open(self.dict_dir / "fuzzy_soundex_encoded_words.json", "rb") as f:
+            self.fuzzy_soundex_dict = orjson.loads(f.read())
+
+        self.fuzzy_soundex = FuzzySoundex()
+        self.spellchecker = Speller()
+
+        self._query_prefix_cached = lru_cache(maxsize=CACHE_SIZE)(self._query_prefix)
+        self._suggest_cached = lru_cache(maxsize=CACHE_SIZE)(self._suggest)
+        self._translations_cached = lru_cache(maxsize=CACHE_SIZE)(
+            self._lookup_translations
+        )
+
+        self.reload_substitutions(force=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self):
+        if self._db_connection is not None:
+            self._db_connection.close()
+            self._db_connection = None
+        self._query_prefix_cached.cache_clear()
+        self._suggest_cached.cache_clear()
+        self._translations_cached.cache_clear()
+
+    def _get_db(self) -> sqlite3.Connection:
+        if self._db_connection is None:
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            self._db_connection = sqlite3.connect(
+                uri, uri=True, check_same_thread=False
+            )
+        return self._db_connection
+
+    def _query_prefix(self, query: str) -> List[str]:
+        if not query:
+            return []
+        cursor = self._get_db().cursor()
+        cursor.execute(
+            "SELECT word FROM words WHERE word >= ? AND word < ? "
+            "ORDER BY frequency DESC LIMIT ?",
+            (query, query + "\uffff", PREFIX_LIMIT),
+        )
+        return [row[0] for row in cursor.fetchall()]
+
+    def _suggest(self, query: str) -> List[str]:
+        if not query:
+            return []
+        alternatives = self.spellchecker.get_candidates(query)
+        alternatives.sort(key=lambda item: item[0], reverse=True)
+        spell_words = [word for _, word in alternatives]
+
+        if len(query) < PHONETIC_MIN_LEN:
+            return spell_words
+
+        phonetic_words: List[str] = []
+        try:
+            encoded_key = self.fuzzy_soundex.phonetics(query)
+            phonetic_words = list(self.fuzzy_soundex_dict.get(encoded_key, []))
+            phonetic_words.sort(
+                key=lambda word: textdistance.damerau_levenshtein(query, word)
+            )
+        except Exception as exc:
+            logger.warning("Phonetic suggestion failed for {!r}: {}", query, exc)
+
+        pinyin_words = self.pinyin_dict.get(query, [])[:PINYIN_LIMIT]
+        return spell_words[:SPELL_LIMIT] + pinyin_words + phonetic_words
+
+    def _lookup_translations(self, words: Tuple[str, ...]) -> Dict[str, Tuple[str, str]]:
+        if not words:
+            return {}
+        placeholders = ", ".join("?" * len(words))
+        cursor = self._get_db().cursor()
+        cursor.execute(
+            f"SELECT word, translation, ipa FROM words WHERE word IN ({placeholders})",
+            words,
+        )
+        return {
+            word: ((translation or "").replace("|", " "), ipa or "")
+            for word, translation, ipa in cursor.fetchall()
+        }
+
+    def reload_substitutions(self, force: bool = False) -> bool:
+        try:
+            mtime_ns = self.substitutions_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+
+        if (
+            not force
+            and self._substitutions_loaded
+            and mtime_ns == self._substitutions_mtime_ns
+        ):
+            return False
+
+        if mtime_ns is None:
+            changed = bool(self.substitutions)
+            self.substitutions = {}
+            self._substitutions_loaded = True
+            self._substitutions_mtime_ns = None
+            return changed
+
+        try:
+            with open(self.substitutions_path, "rb") as f:
+                raw = orjson.loads(f.read())
+            if not isinstance(raw, dict):
+                raise ValueError("expected a JSON object")
+        except (ValueError, OSError) as exc:
+            logger.warning(
+                "Failed to load substitutions from {}: {}",
+                self.substitutions_path,
+                exc,
+            )
+            self._substitutions_loaded = True
+            self._substitutions_mtime_ns = mtime_ns
+            return False
+
+        parsed = {}
+        for key, value in raw.items():
+            values = _substitution_values(value)
+            if values:
+                parsed[str(key).lower()] = values
+
+        self.substitutions = parsed
+        self._substitutions_loaded = True
+        self._substitutions_mtime_ns = mtime_ns
+        return True
+
+    def candidates(self, prefix: str, show_ipa: Optional[bool] = None) -> List[Candidate]:
+        if not prefix:
+            return []
+        if show_ipa is None:
+            show_ipa = self.show_ipa
+
+        query = prefix.lower()
+        selected = []
+        seen_commit = set()
+        seen_words = set()
+
+        def add_candidate(commit_text: str, source: str, db_word: Optional[str]):
+            if not commit_text or commit_text in seen_commit:
+                return
+            seen_commit.add(commit_text)
+            selected.append((commit_text, source, db_word))
+
+        for value in _substitution_values(self.substitutions.get(query)):
+            add_candidate(value, "substitution", None)
+
+        add_candidate(prefix, "input", query)
+
+        for word in self._query_prefix_cached(query) + self._suggest_cached(query):
+            if word in seen_words:
+                continue
+            seen_words.add(word)
+            if prefix and word.lower().startswith(query):
+                commit_text = prefix + word[len(query):]
+            else:
+                commit_text = word
+            add_candidate(commit_text, "word", word)
+
+        selected = selected[:MAX_CANDIDATES]
+        lookup_words = tuple(
+            db_word
+            for _, source, db_word in selected
+            if source != "substitution" and db_word
+        )
+        translations = self._translations_cached(lookup_words) if show_ipa else {}
+
+        results = []
+        for commit_text, source, db_word in selected:
+            if source == "substitution" or not show_ipa:
+                display_text = commit_text
+            else:
+                translation, ipa = translations.get(db_word, ("", ""))
+                parts = [commit_text]
+                if ipa:
+                    parts.append(f"[{ipa}]")
+                if translation:
+                    parts.append(translation)
+                display_text = " ".join(parts)[:MAX_DISPLAY_LEN]
+            results.append(Candidate(commit_text, display_text, source))
+
+        return results

@@ -14,8 +14,8 @@ install:
   - git submodule update
 
 test_script:
-  - echo "run unit tests"
-  - .\python\\python3\\virtualenv\\Scripts\\python.exe .\python\\input_methods\\hallelujah\\test.py
+  - echo "run unit and IPC smoke tests"
+  - .\python\\python3\\virtualenv\\Scripts\\python.exe -m unittest discover -s tests -p "test_hallelujah*.py" -v
 
 build_script:
   - .\build.bat

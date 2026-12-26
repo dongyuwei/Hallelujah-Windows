@@ -13,9 +13,9 @@
 3. 即时翻译功能(显示音标，及英文单词的中文释义)。
 4. 支持按拼音来输出对应英文。如输入`suanfa`，输入法会候选词中会显示 `algorithm`。
 5. 支持按英文单词的模糊音来输入。 如输入 `kerrage` 可以得到 `courage` 候选词，也可以输入 `aosome` 或者 `ausome` 来得 `awesome` 候选词。
-6. 具备 Text-Expander 功能。 本输入法会自动读取定义在用户目录下的`C:\Users\<user>\hallelujah.json` 文件，你可以定义自己常用的词组，比如 `{"yem":"you expand me"}`，那么当输入 `yem` 时会显示 `you expand me` 。
-7. 选词方式：数字键 1~9 及 `Enter` 回车键和 `Space` 空格键均可选词提交。`Space` 空格键选词默认会自动附加一个空格在单词后面。`Enter` 回车键选词则不会附加空格。
-8. 用户可以按  ``` ctrl + ` ```组合键来隐藏/显示 IPA音标和单词翻译。 User can toggle the IPA and translation with ``` ctrl + ` ``` key combination.
+6. 具备 Text-Expander 功能。本输入法会自动读取用户目录下的 `C:\Users\<user>\hallelujah.json` 文件，例如 `{"yem":"you expand me"}`，输入 `yem` 时首选就是 `you expand me`。值也可以写成字符串数组提供多个候选，如 `{"todo":["fix [bug] now","fix issue"]}`。修改并保存该文件后会按文件修改时间自动热加载，无需重启输入法进程；JSON 解析失败时会保留上一份有效配置并写警告日志。匹配时不区分缩写大小写，按原文本整串上屏（包含 `[` 等符号也不会被截断）。
+7. 选词与上屏方式：数字键 `1`~`9` 和 `Space` 空格键提交当前/指定候选并自动在末尾附加一个空格；`Enter` 回车键提交但不附加空格；`Esc` 取消当前组合并关闭候选窗，不上屏未提交内容；`Backspace` 逐字删除组合串。组合中按 `0` 或超出候选数量的数字键时，会把该数字追加到当前选中候选后一起提交，不会丢弃已输入内容；未在组合状态时数字键直接交给应用程序输入。组合中按 `Ctrl+C/V/X` 等 `Ctrl` 组合键或 `Alt` 组合键不会拦截，直接交给应用程序处理。
+8. 用户可以按 ``` ctrl + ` ``` 组合键（或点击语言栏上的 `IPA` 切换按钮）来隐藏/显示 IPA 音标和单词翻译，该设置在同一个后端进程内跨应用共享。空闲未输入时按 ``` ctrl + ` ``` 只切换显示设置，不会弹出候选窗。 User can toggle the IPA and translation with ``` ctrl + ` ``` key combination or the `IPA` language bar button.
 
 # 下载安装
 
@@ -32,7 +32,37 @@
 3. 使用 NSIS 构建 install exe 文件：
     1. Compile NSI scripts
     2. File -> Load script... -> installer/installer.nsi
-4. CI 构建可参考 `.github/workflows/`：`ci.yaml`（构建检查）、`release.yml`（push 到 master 时自动构建并发布 Release，文档类改动不触发）
+4. CI 构建见 `.github/workflows/ci.yaml`：`build` job 运行 Python 单元测试与 IPC smoke test、C++ 编译和 NSIS 打包；`release` job 在 push 到 `master` 时自动发布 Release（文档类改动不触发）
+
+## 运行 Python 测试（支持 Windows / macOS / Linux）
+
+测试位于根目录 `tests/`，不依赖 Windows 桌面环境，也不写真实用户目录：
+
+- `tests/test_hallelujah.py`：查词引擎（前缀/拼音/模糊音/纠错合并、只读数据库、Text-Expander 热加载与异常容错）和按键状态机（通过基类 `handleRequest` 断言返回的 reply）。
+- `tests/test_hallelujah_ipc.py`：启动真实 `python/server.py` 子进程，按 PIME 协议（`<client_id>|<json>` → `PIME_MSG|<client_id>|<json>`）走 stdin/stdout 做端到端 smoke test，覆盖多客户端共享引擎、停用后连接仍可用、Text-Expander 热加载与协议纯净性。
+
+一键运行（推荐，macOS 和 Windows 通用）：
+
+```bash
+./test.sh        # 若克隆后无执行权限（Permission denied），运行 bash test.sh 即可
+```
+
+`test.sh` 按系统自动选择解释器：Windows（Git Bash / MSYS / Cygwin）直接使用仓库内置的 `python/python3/virtualenv/Scripts/python.exe`；macOS / Linux 使用项目内 `.venv/bin/python`（若 `.venv` 不存在会自动用本机 `python3.12`/`python3.11`/`python3.13`/`python3` 创建并安装 `requirements.txt`，`.venv/` 已在 `.gitignore` 中忽略）。后续重复执行不会重复安装依赖。
+
+如果不用脚本，也可以手动在 macOS / Linux 上执行：
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p "test_hallelujah*.py" -v
+```
+
+Windows CI 使用仓库内置虚拟环境解释器执行同一命令：`.\python\python3\virtualenv\Scripts\python.exe -m unittest discover -s tests -p "test_hallelujah*.py" -v`。
+
+### Python 层代码结构与词库约定
+
+- `python/input_methods/hallelujah/engine.py`：纯查词引擎 `HallelujahEngine`，不依赖 TSF/Windows 环境变量；返回结构化 `Candidate(commit_text, display_text, source)`，把上屏文本与候选窗显示文本分离。SQLite 以 `mode=ro&immutable=1` 只读直连安装目录词库，不复制 DB、不生成 `-wal`/`-shm` 文件；查询与候选结果使用有界 `lru_cache` 缓存。词库只在首次创建引擎时懒加载一次，由同进程内所有输入法实例共享（不要在单个实例 `onDeactivate` 时关闭共享连接）。
+- `python/input_methods/hallelujah/ime_hallelujah.py`：PIME `TextService` 薄适配层，只负责按键分发、候选光标和 reply 组装。
+- `dict/words_with_frequency_and_translation_and_ipa.sqlite3` 已转为 `PRAGMA journal_mode=DELETE`。修改或重新生成词库时请保持 rollback journal（不要以 WAL 模式保存后再提交），否则只读直连语义会受影响。
+- 词库文件（`cedict.json`、`fuzzy_soundex_encoded_words.json`、上述 sqlite DB）是预生成资产，直接随仓库与安装包分发；运行时不会修改它们。安装包打包时已排除 `__pycache__`、`*.pyc` 和 sqlite sidecar 文件。
 
 ## DeepWiki
 https://deepwiki.com/dongyuwei/Hallelujah-Windows
@@ -46,9 +76,9 @@ https://github.com/EasyIME/forum/issues/11
 参考： https://github.com/EasyIME/PIME/issues/50
 已经安装的输入法，如果需要修改生效，则结束 node 或者 python 进程即可，会自动重启新进程（在任务管理器在可以查看进程的 pid 发生了变化）。
 
-## Log 日志(win 11 中可以搜索 `%AppData%` 快速定位到)
+## Log 日志（win 11 中可按 Win+R 输入 `%LocalAppData%\PIME\Log` 打开）
 
-`C:\Users\<user>\AppData\Local\PIME\Log`
+`C:\Users\<user>\AppData\Local\PIME\Log\PIME-hallelujah.log`（单文件达到 10 MB 自动轮转，保留 7 天）
 
 ## pip install packages
 - I use Python 3.11.1
