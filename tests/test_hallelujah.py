@@ -18,6 +18,7 @@ for _p in (str(PYTHON_DIR), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 import keycodes  # noqa: E402
+import textdistance  # noqa: E402
 from loguru import logger  # noqa: E402
 from textService import COMMAND_LEFT_CLICK, KeyEvent  # noqa: E402
 
@@ -74,20 +75,101 @@ class HallelujahEngineTest(unittest.TestCase):
 
         self.addCleanup(restore)
 
-    def test_dictionaries_lazy_suggest_data_and_pinyin(self):
+    def test_dictionaries_lazy_suggest_data_and_sqlite_lookups(self):
         self.assertEqual(self.engine._pinyin_words("nihao")[0], "你好")
         self.assertIn("algorithm", self.engine._pinyin_words("suanfa"))
+        self.assertFalse((self.engine.dict_dir / "cedict.json").exists())
+        self.assertFalse(
+            (self.engine.dict_dir / "fuzzy_soundex_encoded_words.json").exists()
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             with HallelujahEngine(
                 substitutions_path=Path(tmp) / "s.json"
             ) as eng:
                 self.assertIsNone(eng.spellchecker)
-                self.assertIsNone(eng.fuzzy_soundex_dict)
-                words = eng._suggest("aosome")
-                self.assertIn("awesome", words)
+                words = eng._suggest("kerrage")
                 self.assertIsNotNone(eng.spellchecker)
-                self.assertTrue(eng.fuzzy_soundex_dict)
+                self.assertIn("courage", words)
+
+    def test_soundex_table_full_integrity_and_missing_code(self):
+        with open(
+            REPO_ROOT / "dictionary" / "fuzzy_soundex_encoded_words.json",
+            encoding="utf-8",
+        ) as f:
+            source = json.load(f)
+
+        cursor = self.engine._get_db().cursor()
+        rows = cursor.execute(
+            "SELECT code, words FROM fuzzy_soundex_words"
+        ).fetchall()
+        db_map = {
+            code: words.split("\n") if words else [] for code, words in rows
+        }
+        self.assertEqual(len(db_map), len(source))
+        self.assertEqual(db_map, source)
+
+        self.assertEqual(self.engine._soundex_words("__nonexistent__"), [])
+
+        self.engine._ensure_suggest_data()
+        spell_top3 = [
+            w
+            for _, w in sorted(
+                self.engine.spellchecker.get_candidates("kerrage"),
+                key=lambda item: item[0],
+                reverse=True,
+            )[:3]
+        ]
+        self.assertNotIn("courage", spell_top3)
+        kerrage = [
+            c.commit_text
+            for c in self.engine.candidates("kerrage", limit=POOL_LIMIT)
+        ]
+        self.assertIn("courage", kerrage)
+
+    def test_soundex_threshold_and_fixed_code_bucket_sort(self):
+        self.engine._ensure_suggest_data()
+        with mock.patch.object(
+            self.engine,
+            "_soundex_words",
+            side_effect=AssertionError("soundex must not be queried for len < 4"),
+        ), mock.patch.object(
+            self.engine,
+            "_pinyin_words",
+            side_effect=AssertionError("pinyin must not be queried for len < 4"),
+        ):
+            short_words = self.engine._suggest("hel")
+            self.assertTrue(short_words)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with HallelujahEngine(
+                substitutions_path=Path(tmp) / "s.json"
+            ) as eng:
+                eng._ensure_suggest_data()
+                with mock.patch.object(
+                    eng.fuzzy_soundex, "phonetics", return_value="D513"
+                ), mock.patch.object(
+                    eng, "_soundex_words", wraps=eng._soundex_words
+                ) as soundex_spy, mock.patch.object(
+                    eng.spellchecker, "get_candidates", return_value=[]
+                ), mock.patch.object(eng, "_pinyin_words", return_value=[]):
+                    query = "dumpxyz"
+                    got = eng._suggest(query)
+                    soundex_spy.assert_called_once_with("D513")
+
+                bucket = eng._soundex_words("D513")
+                expected = sorted(
+                    bucket,
+                    key=lambda w: textdistance.damerau_levenshtein(query, w),
+                )
+                self.assertEqual(got, expected)
+
+                with mock.patch.object(
+                    eng.fuzzy_soundex, "phonetics", return_value="ZZZZZZ"
+                ), mock.patch.object(
+                    eng.spellchecker, "get_candidates", return_value=[]
+                ), mock.patch.object(eng, "_pinyin_words", return_value=[]):
+                    self.assertEqual(eng._suggest(query), [])
 
     def test_db_schema_has_pinyin_table_without_redundant_index(self):
         uri = f"{self.engine.db_path.resolve().as_uri()}?mode=ro&immutable=1"
@@ -100,10 +182,11 @@ class HallelujahEngineTest(unittest.TestCase):
                 ).fetchall()
             }
             self.assertIn("cedict_pinyin", names)
+            self.assertIn("fuzzy_soundex_words", names)
             self.assertIn("sqlite_autoindex_words_1", names)
             self.assertNotIn("idx_word", names)
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 3)
+            self.assertEqual(version, 4)
         finally:
             conn.close()
 
@@ -113,21 +196,13 @@ class HallelujahEngineTest(unittest.TestCase):
 
     def test_build_sqlite_script_idempotent(self):
         script = REPO_ROOT / "dictionary" / "build-sqlite.py"
-        cedict = REPO_ROOT / "dictionary" / "cedict.json"
         with tempfile.TemporaryDirectory() as tmp:
             dst = Path(tmp) / "words.sqlite3"
             shutil.copy2(self.engine.db_path, dst)
             sizes = []
             for _ in range(2):
                 proc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(script),
-                        "--db",
-                        str(dst),
-                        "--cedict",
-                        str(cedict),
-                    ],
+                    [sys.executable, str(script), "--db", str(dst)],
                     capture_output=True,
                     text=True,
                     timeout=60,
@@ -140,6 +215,10 @@ class HallelujahEngineTest(unittest.TestCase):
                 db_path=dst, substitutions_path=Path(tmp) / "s.json"
             ) as eng:
                 self.assertEqual(eng._pinyin_words("nihao")[0], "你好")
+                kerrage = [
+                    c.commit_text for c in eng.candidates("kerrage", limit=50)
+                ]
+                self.assertIn("courage", kerrage)
                 self.assertIn(
                     "algorithm",
                     [c.commit_text for c in eng.candidates("suanfa", limit=50)],

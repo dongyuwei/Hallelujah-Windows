@@ -223,6 +223,10 @@ class HallelujahIPCProcessTest(unittest.TestCase):
         self.assertTrue(enter_b["commitString"])
         self.assertEqual(enter_b["compositionString"], "")
 
+        fuzzy = self.type_text(client_b, "kerrage")
+        words_on_page0 = {d.split(" ", 1)[0] for d in fuzzy["candidateList"]}
+        self.assertIn("courage", words_on_page0)
+
         self.assert_clean_protocol()
 
     def test_text_expander_hot_reload_and_commit_rules(self):
