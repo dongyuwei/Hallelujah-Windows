@@ -11,6 +11,14 @@ on:
       - 'LGPL-2.0.txt'
       - 'PSF.txt'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'AUTHORS.txt'
+      - 'HACKING.txt'
+      - 'LICENSE.txt'
+      - 'APACHE-2.0.txt'
+      - 'LGPL-2.0.txt'
+      - 'PSF.txt'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,6 +54,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: Installer
@@ -54,10 +64,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           VERSION=$(tr -d ' \r' < version.txt)
-          TAG="v${VERSION}.$(date +%Y%m%d%H%M%S).$(git rev-parse --short HEAD)"
+          SHA="$(git rev-parse --short HEAD)"
+          TAG="v${VERSION}.$(date +%Y%m%d%H%M%S).${SHA}"
           ASSET="Hallelujah-PIME-${TAG#v}-setup.exe"
           mv "installer/Hallelujah-PIME-$VERSION-setup.exe" "installer/$ASSET"
+
+          SUBJECT="$(git log -1 --pretty=format:'%s' HEAD)"
+          TITLE="${SUBJECT:-PIME $TAG}"
+
+          RANGE="HEAD"
+          for t in $(git tag --sort=-creatordate); do
+            if [ "$t" != "$TAG" ]; then RANGE="${t}..HEAD"; break; fi
+          done
+          CHANGELOG="$(git log -n 30 --pretty=format:'- %s' "$RANGE")"
+
+          NOTES="Automated release built from commit ${SHA}."
+          if [ -n "$CHANGELOG" ]; then
+            NOTES="$(printf '%s\n\n%s' "$NOTES" "$CHANGELOG")"
+          fi
+
           git tag "$TAG"
           git push origin "$TAG"
-          gh release create "$TAG" "installer/$ASSET" --title "PIME $TAG" --generate-notes --prerelease
+          gh release create "$TAG" "installer/$ASSET" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --prerelease

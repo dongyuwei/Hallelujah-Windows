@@ -32,7 +32,7 @@
 3. 使用 NSIS 构建 install exe 文件：
     1. Compile NSI scripts
     2. File -> Load script... -> installer/installer.nsi
-4. CI 构建见 `.github/workflows/ci.yaml`：`build` job 运行 Python 单元测试与 IPC smoke test、C++ 编译和 NSIS 打包；`release` job 在 push 到 `master` 时自动发布 Release（文档类改动不触发）
+4. CI 构建见 `.github/workflows/ci.yaml`：`build` job 运行 Python 单元测试与 IPC smoke test、C++ 编译和 NSIS 打包；`release` job 在 push 到 `master` 时自动发布 Release（标题为最新提交信息，正文列出上一 tag 以来的提交列表；仅改 `*.md` 或指定许可/说明文档时不触发 push 和 PR 流水线）。AppVeyor（`appveyor.yml`，只构建测试与打包产物，不发布 Release）也通过 `skip_commits.files` 跳过纯文档提交的 push 构建
 
 ## 运行 Python 测试（支持 Windows / macOS / Linux）
 
