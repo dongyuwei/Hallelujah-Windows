@@ -68,8 +68,25 @@ class HallelujahEngineTest(unittest.TestCase):
         self.addCleanup(restore)
 
     def test_dictionaries_loaded(self):
-        self.assertIn("nihao", self.engine.pinyin_dict)
+        self.assertEqual(self.engine._pinyin_words("nihao")[0], "你好")
+        self.assertIn("algorithm", self.engine._pinyin_words("suanfa"))
         self.assertTrue(self.engine.fuzzy_soundex_dict)
+
+    def test_db_schema_has_pinyin_table_without_redundant_index(self):
+        uri = f"{self.engine.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            names = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master"
+                ).fetchall()
+            }
+            self.assertIn("cedict_pinyin", names)
+            self.assertIn("sqlite_autoindex_words_1", names)
+            self.assertNotIn("idx_word", names)
+        finally:
+            conn.close()
 
     def test_prefix_query_and_pinyin_and_spellcheck(self):
         hel = self.engine.candidates("hel")
@@ -85,6 +102,83 @@ class HallelujahEngineTest(unittest.TestCase):
 
     def test_empty_prefix_returns_no_candidates(self):
         self.assertEqual(self.engine.candidates(""), [])
+
+    def test_lazy_suggest_merge_matches_eager_reference(self):
+        subs = {"s": ["s", "see", "she"], "todo": ["fix [bug] now"]}
+        queries = [
+            "h", "he", "hel", "sh", "s", "test", "hello", "aosome", "kerrage",
+            "suanfa", "hezuo", "pinyin", "xylophoneqzz", "Hel", "todo",
+        ]
+        with mock.patch.object(self.engine, "substitutions", subs):
+            for q in queries:
+                query = q.lower()
+                expected = []
+                seen_commit, seen_words = set(), set()
+
+                def add(ct):
+                    if ct and ct not in seen_commit:
+                        seen_commit.add(ct)
+                        expected.append(ct)
+
+                for value in subs.get(query, []):
+                    add(value)
+                add(q)
+                for word in self.engine._query_prefix(
+                    query
+                ) + self.engine._suggest(query):
+                    if word in seen_words:
+                        continue
+                    seen_words.add(word)
+                    add(q + word[len(query):] if word.lower().startswith(query) else word)
+
+                actual = self.engine.candidates(q, show_ipa=False)
+                self.assertEqual(
+                    [c.commit_text for c in actual],
+                    expected[:MAX_CANDIDATES],
+                    msg=q,
+                )
+
+    def test_lazy_suggest_not_computed_when_window_full(self):
+        with mock.patch.object(
+            self.engine,
+            "_suggest_cached",
+            side_effect=AssertionError("suggest should be skipped"),
+        ):
+            items = self.engine.candidates("hel")
+            self.assertEqual(len(items), MAX_CANDIDATES)
+
+        with mock.patch.object(
+            self.engine, "_suggest_cached", wraps=self.engine._suggest_cached
+        ) as spy:
+            items = self.engine.candidates("xylophoneqzz")
+            self.assertTrue(spy.called)
+            self.assertTrue(len(items) >= 1)
+
+    def test_translation_memo_caches_per_word_and_missing_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with HallelujahEngine(
+                substitutions_path=Path(tmp) / "s.json"
+            ) as engine:
+                with mock.patch.object(
+                    engine, "_get_db", wraps=engine._get_db
+                ) as get_db:
+                    first = engine._lookup_translations(("hello",))
+                    self.assertTrue(first["hello"][0])
+                    self.assertEqual(get_db.call_count, 1)
+
+                    second = engine._lookup_translations(("hello", "help"))
+                    self.assertEqual(second["hello"], first["hello"])
+                    self.assertEqual(get_db.call_count, 2)
+
+                    again = engine._lookup_translations(("hello",))
+                    self.assertEqual(again, first)
+                    self.assertEqual(get_db.call_count, 2)
+
+                    engine._lookup_translations(("notawordxyz123",))
+                    self.assertEqual(get_db.call_count, 3)
+                    missing = engine._lookup_translations(("notawordxyz123",))
+                    self.assertEqual(missing, {"notawordxyz123": ("", "")})
+                    self.assertEqual(get_db.call_count, 3)
 
     def test_candidate_limits_and_dedup(self):
         for query in ("h", "sh", "hello", "suanfa", "hezuo", "aosome"):

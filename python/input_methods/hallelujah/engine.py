@@ -2,6 +2,7 @@ import os
 import sqlite3
 import string
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +21,7 @@ PINYIN_LIMIT = 3
 PHONETIC_MIN_LEN = 4
 MAX_DISPLAY_LEN = 50
 CACHE_SIZE = 512
+TRANSLATION_CACHE_SIZE = 4096
 DB_FILENAME = "words_with_frequency_and_translation_and_ipa.sqlite3"
 
 
@@ -61,8 +63,6 @@ class HallelujahEngine:
         self._substitutions_mtime_ns: Optional[int] = None
         self._db_connection: Optional[sqlite3.Connection] = None
 
-        with open(self.dict_dir / "cedict.json", "rb") as f:
-            self.pinyin_dict = orjson.loads(f.read())
         with open(self.dict_dir / "fuzzy_soundex_encoded_words.json", "rb") as f:
             self.fuzzy_soundex_dict = orjson.loads(f.read())
 
@@ -71,9 +71,7 @@ class HallelujahEngine:
 
         self._query_prefix_cached = lru_cache(maxsize=CACHE_SIZE)(self._query_prefix)
         self._suggest_cached = lru_cache(maxsize=CACHE_SIZE)(self._suggest)
-        self._translations_cached = lru_cache(maxsize=CACHE_SIZE)(
-            self._lookup_translations
-        )
+        self._translation_memo: OrderedDict = OrderedDict()
 
         self.reload_substitutions(force=True)
 
@@ -100,7 +98,7 @@ class HallelujahEngine:
             self._db_connection = None
         self._query_prefix_cached.cache_clear()
         self._suggest_cached.cache_clear()
-        self._translations_cached.cache_clear()
+        self._translation_memo.clear()
 
     def _get_db(self) -> sqlite3.Connection:
         if self._db_connection is None:
@@ -150,10 +148,20 @@ class HallelujahEngine:
         cursor = conn.cursor()
         cursor.execute(
             "SELECT word FROM words WHERE word >= ? AND word < ? "
-            "ORDER BY frequency DESC LIMIT ?",
+            "ORDER BY frequency DESC, word ASC LIMIT ?",
             (query, query + "\uffff", PREFIX_LIMIT),
         )
         return [row[0] for row in cursor.fetchall()]
+
+    def _pinyin_words(self, query: str) -> List[str]:
+        cursor = self._get_db().cursor()
+        cursor.execute(
+            "SELECT words FROM cedict_pinyin WHERE pinyin = ?", (query,)
+        )
+        row = cursor.fetchone()
+        if not row or not row[0]:
+            return []
+        return row[0].split("\n")[:PINYIN_LIMIT]
 
     def _suggest(self, query: str) -> List[str]:
         if not query:
@@ -175,22 +183,33 @@ class HallelujahEngine:
         except Exception as exc:
             logger.warning("Phonetic suggestion failed for {!r}: {}", query, exc)
 
-        pinyin_words = self.pinyin_dict.get(query, [])[:PINYIN_LIMIT]
+        pinyin_words = self._pinyin_words(query)
         return spell_words[:SPELL_LIMIT] + pinyin_words + phonetic_words
 
     def _lookup_translations(self, words: Tuple[str, ...]) -> Dict[str, Tuple[str, str]]:
-        if not words:
+        ordered = list(dict.fromkeys(words))
+        if not ordered:
             return {}
-        placeholders = ", ".join("?" * len(words))
-        cursor = self._get_db().cursor()
-        cursor.execute(
-            f"SELECT word, translation, ipa FROM words WHERE word IN ({placeholders})",
-            words,
-        )
-        return {
-            word: ((translation or "").replace("|", " "), ipa or "")
-            for word, translation, ipa in cursor.fetchall()
-        }
+        memo = self._translation_memo
+        missing = [w for w in ordered if w not in memo]
+        if missing:
+            placeholders = ", ".join("?" * len(missing))
+            cursor = self._get_db().cursor()
+            cursor.execute(
+                f"SELECT word, translation, ipa FROM words WHERE word IN ({placeholders})",
+                missing,
+            )
+            found = {
+                word: ((translation or "").replace("|", " "), ipa or "")
+                for word, translation, ipa in cursor.fetchall()
+            }
+            for w in missing:
+                memo[w] = found.get(w, ("", ""))
+                while len(memo) > TRANSLATION_CACHE_SIZE:
+                    memo.popitem(last=False)
+        for w in ordered:
+            memo.move_to_end(w)
+        return {w: memo[w] for w in ordered}
 
     def reload_substitutions(self, force: bool = False) -> bool:
         try:
@@ -250,33 +269,44 @@ class HallelujahEngine:
         seen_words = set()
 
         def add_candidate(commit_text: str, source: str, db_word: Optional[str]):
-            if not commit_text or commit_text in seen_commit:
+            if (
+                len(selected) >= MAX_CANDIDATES
+                or not commit_text
+                or commit_text in seen_commit
+            ):
                 return
             seen_commit.add(commit_text)
             selected.append((commit_text, source, db_word))
 
+        def add_words(words):
+            for word in words:
+                if len(selected) >= MAX_CANDIDATES:
+                    break
+                if word in seen_words:
+                    continue
+                seen_words.add(word)
+                if prefix and word.lower().startswith(query):
+                    commit_text = prefix + word[len(query):]
+                else:
+                    commit_text = word
+                add_candidate(commit_text, "word", word)
+
         for value in _substitution_values(self.substitutions.get(query)):
+            if len(selected) >= MAX_CANDIDATES:
+                break
             add_candidate(value, "substitution", None)
 
         add_candidate(prefix, "input", query)
+        add_words(self._query_prefix_cached(query))
+        if len(selected) < MAX_CANDIDATES:
+            add_words(self._suggest_cached(query))
 
-        for word in self._query_prefix_cached(query) + self._suggest_cached(query):
-            if word in seen_words:
-                continue
-            seen_words.add(word)
-            if prefix and word.lower().startswith(query):
-                commit_text = prefix + word[len(query):]
-            else:
-                commit_text = word
-            add_candidate(commit_text, "word", word)
-
-        selected = selected[:MAX_CANDIDATES]
         lookup_words = tuple(
             db_word
             for _, source, db_word in selected
             if source != "substitution" and db_word
         )
-        translations = self._translations_cached(lookup_words) if show_ipa else {}
+        translations = self._lookup_translations(lookup_words) if show_ipa else {}
 
         results = []
         for commit_text, source, db_word in selected:
